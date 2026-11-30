@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-const { Buffer } = require("buffer");
 const crypto = require("crypto");
 const path = require("path");
 const express = require("express");
@@ -8,6 +7,7 @@ const { LRUCache } = require("lru-cache");
 const { getRouter } = require("stremio-addon-sdk");
 const addonInterface = require("./addon");
 const { createAddonInterface } = require("./addon");
+const { decodeProviderKey } = require("./lib/config");
 const { composeDiagnosticVtt, parseDiagnosticSubtitlePayload } = require("./lib/diagnostic-subtitle");
 const logger = require("./lib/logger");
 const { contentType, recordHttpRequest, renderMetrics } = require("./lib/metrics");
@@ -22,7 +22,8 @@ const { createRateLimiters } = require("./lib/rate-limit");
 const { renderConfigPage } = require("./lib/web-page");
 const { getGeneratedSubtitleResponse, getJobsStatus } = require("./subtitle-service");
 const { getGeneratedSubtitleCacheStats } = require("./lib/generated-subtitle-cache");
-const { testGroqApiKey, DEFAULT_GROQ_MODEL, breaker, getProviders } = require("./lib/groq-translator");
+const { testGroqApiKey, DEFAULT_GROQ_MODEL, breaker, getProviders, groqRequestOptions, resolveGroqModel } = require("./lib/groq-translator");
+const { buildRequestBody } = require("./lib/llm-stream");
 
 const DEFAULT_CONFIGURED_ROUTER_CACHE_MAX = 100;
 const DEFAULT_CONFIGURED_ROUTER_CACHE_TTL_SECONDS = 6 * 60 * 60;
@@ -81,9 +82,7 @@ function createApp() {
 
     app.get("/test-groq", async (req, res, next) => {
         try {
-            const apiKey = req.query.apiKey
-                ? Buffer.from(String(req.query.apiKey).replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
-                : process.env.GROQ_API_KEY;
+            const apiKey = req.query.apiKey ? decodeProviderKey(req.query.apiKey) : process.env.GROQ_API_KEY;
             const result = await testGroqApiKey({
                 groqApiKey: apiKey,
                 groqModel: req.query.model,
@@ -95,8 +94,9 @@ function createApp() {
     });
 
     // Short-lived cache so rapid repeated "Check models quota" clicks don't re-probe
-    // every model (probing is slow, especially for NVIDIA models).
-    let modelsStatusCache = null; // { at, payload }
+    // every model (probing is slow, especially for NVIDIA models). Keyed by the caller's
+    // Groq key so one user's probe result is never served to another user.
+    const modelsStatusCache = new Map(); // keyHash -> { at, payload }
 
     // Probe one (provider, model) with a tiny STREAMING request. We only need the first token
     // (or stream end) to confirm the model answers — we do NOT wait for the full completion,
@@ -130,16 +130,22 @@ function createApp() {
                     Authorization: `Bearer ${provider.apiKey}`,
                     Accept: "text/event-stream",
                 },
-                body: JSON.stringify({
-                    model,
-                    messages: [
-                        { role: "system", content: "You are a translation assistant. Reply with the single word: ok" },
-                        { role: "user", content: "ping" },
-                    ],
-                    temperature: 0,
-                    max_tokens: 5,
-                    stream: true,
-                }),
+                body: JSON.stringify(
+                    buildRequestBody(
+                        model,
+                        [
+                            {
+                                role: "system",
+                                content: "You are a translation assistant. Reply with the single word: ok",
+                            },
+                            { role: "user", content: "ping" },
+                        ],
+                        {
+                            temperature: 0,
+                            ...(provider.id === "groq" ? groqRequestOptions(model, 16) : { maxTokens: 16 }),
+                        },
+                    ),
+                ),
                 signal: controller.signal,
             });
 
@@ -205,20 +211,20 @@ function createApp() {
 
     app.get("/models-status", async (req, res, next) => {
         try {
+            // Groq key may come from the query (encoded) or env; the generic LLM provider key
+            // is always taken from env (not exposed in the URL).
+            const groqKey = req.query.apiKey ? decodeProviderKey(req.query.apiKey) : process.env.GROQ_API_KEY;
+
             // Serve a cached result if it is fresh (<= 30s) — probing 10+ models across
             // providers is slow, and quota state does not change in seconds.
             const MODELS_STATUS_CACHE_MS = 30_000;
             const now = Date.now();
-            if (modelsStatusCache && now - modelsStatusCache.at < MODELS_STATUS_CACHE_MS) {
-                res.json(modelsStatusCache.payload);
+            const cacheKey = crypto.createHash("sha256").update(groqKey || "").digest("hex");
+            const cached = modelsStatusCache.get(cacheKey);
+            if (cached && now - cached.at < MODELS_STATUS_CACHE_MS) {
+                res.json(cached.payload);
                 return;
             }
-
-            // Groq key may come from the query (encoded) or env; the generic LLM provider key
-            // is always taken from env (not exposed in the URL).
-            const groqKey = req.query.apiKey
-                ? Buffer.from(String(req.query.apiKey).replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
-                : process.env.GROQ_API_KEY;
 
             const providers = getProviders({ groqApiKey: groqKey });
             if (providers.length === 0 || !providers.some((p) => p.apiKey)) {
@@ -258,7 +264,11 @@ function createApp() {
                 models: probes,
                 cached: false,
             };
-            modelsStatusCache = { at: now, payload: { ...payload, cached: true } };
+            // Drop stale entries so the map cannot grow unbounded with distinct keys.
+            for (const [key, entry] of modelsStatusCache) {
+                if (now - entry.at >= MODELS_STATUS_CACHE_MS) modelsStatusCache.delete(key);
+            }
+            modelsStatusCache.set(cacheKey, { at: now, payload: { ...payload, cached: true } });
             res.json(payload);
         } catch (error) {
             next(error);
@@ -282,7 +292,7 @@ function createApp() {
                 addon: addonInterface.manifest.name,
                 groqApiKeyConfigured: Boolean(process.env.GROQ_API_KEY),
                 llmProviderConfigured: Boolean(process.env.LLM_BASE_URL && process.env.LLM_API_KEY),
-                defaultModel: process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL,
+                defaultModel: resolveGroqModel(process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL),
                 providers,
                 cache: cacheStats,
                 jobs: jobStats,
@@ -466,10 +476,6 @@ function isPrivateAddress(address) {
         ip.startsWith("fc") ||
         ip.startsWith("fd")
     );
-}
-
-function decodeProviderKey(value) {
-    return Buffer.from(String(value).replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
 }
 
 if (require.main === module) {

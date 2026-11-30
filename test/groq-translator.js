@@ -9,6 +9,7 @@ const {
     DEFAULT_GROQ_MODEL,
     breaker,
     parseRetryAfterMs,
+    resolveGroqModel,
 } = require("../lib/groq-translator");
 const { translateCues } = require("../lib/translator");
 const { streamChatCompletion } = require("../lib/llm-stream");
@@ -39,18 +40,25 @@ describe("Groq translator", function () {
         global.fetch = originalFetch;
     });
 
-    it("lists six Groq models", function () {
-        assert.equal(GROQ_MODELS.length, 6);
-        assert.ok(GROQ_MODELS.includes("groq/compound-mini"));
-        assert.ok(GROQ_MODELS.includes("llama-3.1-8b-instant"));
-        assert.ok(GROQ_MODELS.includes("llama-3.3-70b-versatile"));
-        assert.ok(GROQ_MODELS.includes("openai/gpt-oss-120b"));
-        assert.ok(GROQ_MODELS.includes("openai/gpt-oss-20b"));
-        assert.ok(GROQ_MODELS.includes("qwen/qwen3.6-27b"));
+    it("lists the current Groq models and drops decommissioned ones", function () {
+        assert.deepEqual(GROQ_MODELS, ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]);
+        // Deprecated/removed model IDs must not be probed or rotated anymore.
+        assert.ok(!GROQ_MODELS.includes("groq/compound-mini"));
+        assert.ok(!GROQ_MODELS.includes("llama-3.1-8b-instant"));
+        assert.ok(!GROQ_MODELS.includes("llama-3.3-70b-versatile"));
+        assert.ok(!GROQ_MODELS.includes("qwen/qwen3.6-27b"));
     });
 
-    it("defaults to a sensible Groq model", function () {
-        assert.equal(DEFAULT_GROQ_MODEL, "llama-3.3-70b-versatile");
+    it("defaults to a currently supported Groq model", function () {
+        assert.equal(DEFAULT_GROQ_MODEL, "openai/gpt-oss-120b");
+    });
+
+    it("resolves decommissioned model IDs to their replacements", function () {
+        assert.equal(resolveGroqModel("llama-3.3-70b-versatile"), "openai/gpt-oss-120b");
+        assert.equal(resolveGroqModel("llama-3.1-8b-instant"), "openai/gpt-oss-20b");
+        assert.equal(resolveGroqModel("groq/compound-mini"), "openai/gpt-oss-20b");
+        assert.equal(resolveGroqModel("qwen/qwen3.6-27b"), "qwen/qwen3.8-27b");
+        assert.equal(resolveGroqModel("openai/gpt-oss-20b"), "openai/gpt-oss-20b");
     });
 
     it("throws when the API key is missing (so the caller serves a notice, not the source text)", async function () {
@@ -92,7 +100,7 @@ describe("Groq translator", function () {
             groqApiKey: "gsk_test",
             sourceLang: "en",
             targetLang: "vi",
-            groqModel: "llama-3.1-8b-instant",
+            groqModel: "openai/gpt-oss-20b",
         });
         const requests = [];
         global.fetch = async (url, options) => {
@@ -106,7 +114,7 @@ describe("Groq translator", function () {
         };
 
         await translateGroqBatch(["Hello"], config);
-        assert.equal(requests[0].body.model, "llama-3.1-8b-instant");
+        assert.equal(requests[0].body.model, "openai/gpt-oss-20b");
     });
 
     it("throws when all models return mismatched line counts", async function () {
@@ -170,11 +178,11 @@ describe("Groq translator", function () {
             },
         });
 
-        const result = await testGroqApiKey({ groqApiKey: "good", groqModel: "llama-3.1-8b-instant" });
+        const result = await testGroqApiKey({ groqApiKey: "good", groqModel: "openai/gpt-oss-20b" });
         assert.equal(result.ok, true, "a 429 must NOT fail the key test");
         assert.equal(result.status, 429);
         assert.equal(result.rateLimited, true);
-        assert.equal(result.model, "llama-3.1-8b-instant");
+        assert.equal(result.model, "openai/gpt-oss-20b");
     });
 
     it("resumes from progress and skips already-translated cues to save tokens", async function () {
@@ -247,7 +255,7 @@ describe("Groq translator", function () {
         global.fetch = async (url, options) => {
             const body = JSON.parse(options.body);
             called.push(body.model);
-            if (body.model === "llama-3.3-70b-versatile") {
+            if (body.model === DEFAULT_GROQ_MODEL) {
                 return {
                     ok: false,
                     status: 429,
@@ -267,10 +275,10 @@ describe("Groq translator", function () {
         const translated = await translateGroqBatch(["Hello", "World"], config);
         assert.deepEqual(translated, ["Xin chào", "Thế giới"]);
         // The rate-limited default was called, then a healthy model took over.
-        assert.ok(called.includes("llama-3.3-70b-versatile"));
-        assert.ok(called.some((m) => m !== "llama-3.3-70b-versatile"));
+        assert.ok(called.includes(DEFAULT_GROQ_MODEL));
+        assert.ok(called.some((m) => m !== DEFAULT_GROQ_MODEL));
         // The default model's circuit is now open (skipped on subsequent chunks).
-        assert.equal(breaker.isOpen("groq:llama-3.3-70b-versatile"), true);
+        assert.equal(breaker.isOpen(`groq:${DEFAULT_GROQ_MODEL}`), true);
         breaker.reset();
     });
 
@@ -282,7 +290,7 @@ describe("Groq translator", function () {
         let callsToDefault = 0;
         global.fetch = async (url, options) => {
             const body = JSON.parse(options.body);
-            if (body.model === "llama-3.3-70b-versatile") {
+            if (body.model === DEFAULT_GROQ_MODEL) {
                 callsToDefault += 1;
                 // First call: short per-minute 429. Second call (the retry): success.
                 if (callsToDefault === 1) {
@@ -313,7 +321,7 @@ describe("Groq translator", function () {
         assert.deepEqual(translated, ["Xin chào", "Thế giới"]);
         // The default model was called twice (initial 429 + backoff retry) and succeeded.
         assert.equal(callsToDefault, 2);
-        assert.equal(breaker.isOpen("groq:llama-3.3-70b-versatile"), false);
+        assert.equal(breaker.isOpen(`groq:${DEFAULT_GROQ_MODEL}`), false);
         breaker.reset();
     });
 
@@ -357,36 +365,63 @@ describe("Groq translator", function () {
         }
     });
 
-    it("rotates to a reasoning model when non-reasoning models are rate-limited", async function () {
-        this.timeout(15000);
-        breaker.reset();
-        const config = getSubtitleConfig({ groqApiKey: "gsk_test", sourceLang: "en", targetLang: "vi" });
-        const attempted = [];
+    it("sends Groq reasoning controls and max_completion_tokens for GPT-OSS", async function () {
+        const config = getSubtitleConfig({
+            groqApiKey: "gsk_test",
+            sourceLang: "en",
+            targetLang: "vi",
+            groqModel: "openai/gpt-oss-20b",
+        });
+        let requestBody;
         global.fetch = async (url, options) => {
-            const body = JSON.parse(options.body);
-            attempted.push(body.model);
-            // Non-reasoning Groq models are rate-limited (long cooldown).
-            if (["groq/compound-mini", "llama-3.1-8b-instant", "llama-3.3-70b-versatile"].includes(body.model)) {
-                return {
-                    ok: false,
-                    status: 429,
-                    json: async () => ({ error: { message: "Please try again in 1h2m26s" } }),
-                };
-            }
-            // A reasoning model (qwen) is available and succeeds.
+            requestBody = JSON.parse(options.body);
             return {
                 ok: true,
-                json: async () => ({ choices: [{ message: { content: "1. Xin chào\n2. Thế giới" } }] }),
+                json: async () => ({ choices: [{ message: { content: "1. Xin chào" } }] }),
             };
         };
 
-        const translated = await translateGroqBatch(["Hello", "World"], config);
-        assert.deepEqual(translated, ["Xin chào", "Thế giới"]);
-        // A reasoning model (previously filtered out) was actually attempted and succeeded.
-        const reasoningAttempted = attempted.some((m) =>
-            ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"].includes(m),
+        await translateGroqBatch(["Hello"], config);
+
+        // Reasoning tokens count against the completion budget, so use max_completion_tokens
+        // and keep reasoning low/hidden for subtitle translation.
+        assert.equal(requestBody.max_completion_tokens, 4000);
+        assert.equal(requestBody.max_tokens, undefined);
+        assert.equal(requestBody.reasoning_effort, "low");
+        assert.equal(requestBody.include_reasoning, false);
+    });
+
+    it("disables reasoning for Qwen 3.8 translation", async function () {
+        const config = getSubtitleConfig({
+            groqApiKey: "gsk_test",
+            sourceLang: "en",
+            targetLang: "vi",
+            groqModel: "qwen/qwen3.8-27b",
+        });
+        let requestBody;
+        global.fetch = async (url, options) => {
+            requestBody = JSON.parse(options.body);
+            return {
+                ok: true,
+                json: async () => ({ choices: [{ message: { content: "1. Xin chào" } }] }),
+            };
+        };
+
+        await translateGroqBatch(["Hello"], config);
+        assert.equal(requestBody.reasoning_effort, "none");
+    });
+
+    it("circuit breaker filters the model pool by provider:model key", function () {
+        breaker.reset();
+        const pool = [
+            { providerId: "groq", model: "a" },
+            { providerId: "groq", model: "b" },
+        ];
+        breaker.markRateLimited("groq:a", 60_000);
+        assert.deepEqual(
+            breaker.available(pool).map((entry) => entry.model),
+            ["b"],
         );
-        assert.ok(reasoningAttempted, "a reasoning model should be tried when non-reasoning are rate-limited");
         breaker.reset();
     });
 
@@ -436,7 +471,7 @@ describe("Groq translator", function () {
             const body = JSON.parse(options.body);
             attempted.push(body.model);
             // Default model splits one cue into two -> over-count -> must fail this attempt.
-            if (body.model === "llama-3.3-70b-versatile") {
+            if (body.model === DEFAULT_GROQ_MODEL) {
                 return {
                     ok: true,
                     json: async () => ({ choices: [{ message: { content: "1. Xin chào\n2. Thế giới\n3. Lỗi" } }] }),
@@ -451,8 +486,8 @@ describe("Groq translator", function () {
         const translated = await translateGroqBatch(["Hello", "World"], config);
         assert.deepEqual(translated, ["Xin chào", "Thế giới"]);
         // The over-count model was tried AND then a fallback model produced the correct count.
-        assert.ok(attempted.includes("llama-3.3-70b-versatile"));
-        assert.ok(attempted.some((m) => m !== "llama-3.3-70b-versatile"));
+        assert.ok(attempted.includes(DEFAULT_GROQ_MODEL));
+        assert.ok(attempted.some((m) => m !== DEFAULT_GROQ_MODEL));
         breaker.reset();
     });
 

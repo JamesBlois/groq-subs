@@ -1,5 +1,6 @@
 const assert = require("assert");
 const { once } = require("events");
+const { DEFAULT_GROQ_MODEL } = require("../lib/groq-translator");
 const { getJson, getResponse, getText } = require("./helpers/http");
 
 describe("live configured subtitle addon", function () {
@@ -49,7 +50,7 @@ describe("live configured subtitle addon", function () {
         assert.equal(status.addon, "Groq Subs");
         assert.ok(Array.isArray(status.providers) && status.providers.length > 0);
         assert.equal(status.providers[0].id, "groq");
-        assert.equal(status.providers[0].models[0].model, "groq/compound-mini");
+        assert.ok(status.providers[0].models.some((entry) => entry.model === DEFAULT_GROQ_MODEL));
         assert.equal(typeof status.providers[0].models[0].circuitOpen, "boolean");
         assert.ok(status.jobs && typeof status.jobs.activeJobCount === "number");
         assert.ok(status.cache && typeof status.cache.memoryEntryCount === "number");

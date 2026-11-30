@@ -16,8 +16,7 @@ const {
 const { getPublicBaseUrl } = require("./lib/public-url");
 const { composeVtt, parseSubtitleCues } = require("./lib/subtitle-parser");
 const { searchPublicStremioOpenSubtitles } = require("./lib/stremio-subtitles");
-const { translateCues } = require("./lib/translator");
-const { translationProvider } = require("./lib/translator");
+const { translateCues, translationProvider } = require("./lib/translator");
 const RESULT_LIMIT = Number(process.env.SUBTITLE_RESULT_LIMIT || 3);
 const GENERATED_SUBTITLE_CACHE_CONTROL = "public, max-age=86400";
 const DIAGNOSTIC_SUBTITLE_CACHE_CONTROL = "no-store";

@@ -1,6 +1,6 @@
 const { addonBuilder } = require("stremio-addon-sdk");
 const { getSubtitleOptions } = require("./subtitle-service");
-const { DEFAULT_GROQ_MODEL } = require("./lib/groq-translator");
+const { DEFAULT_GROQ_MODEL, resolveGroqModel } = require("./lib/groq-translator");
 
 // Docs: https://github.com/Stremio/stremio-addon-sdk/blob/master/docs/api/responses/manifest.md
 const manifest = {
@@ -29,7 +29,7 @@ function createManifest(config) {
     return {
         ...manifest,
         name: `${manifest.name} ${config.sourceLang}->${config.targetLang}`,
-        description: `${manifest.description}: ${config.sourceLang} subtitles with ${config.targetLang} translation via Groq (${config.groqModel || DEFAULT_GROQ_MODEL})`,
+        description: `${manifest.description}: ${config.sourceLang} subtitles with ${config.targetLang} translation via Groq (${resolveGroqModel(config.groqModel || DEFAULT_GROQ_MODEL)})`,
     };
 }
 

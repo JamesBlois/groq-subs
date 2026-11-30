@@ -39,14 +39,15 @@ The generated subtitle is one double subtitle: source language on top, translate
 
 ### Groq models
 
-The addon supports selecting one of these models (the selected one becomes the default for that configured addon instance):
+The addon supports selecting one of the current GroqCloud models (the selected one becomes the default for that configured addon instance):
 
-- `groq/compound-mini`
-- `llama-3.1-8b-instant`
-- `llama-3.3-70b-versatile` (default)
-- `openai/gpt-oss-120b`
+- `openai/gpt-oss-120b` (default)
 - `openai/gpt-oss-20b`
-- `qwen/qwen3.6-27b`
+- `qwen/qwen3.8-27b`
+
+Groq's 2026 deprecations removed `groq/compound`, `groq/compound-mini`, `llama-3.1-8b-instant`, `llama-3.3-70b-versatile` and `qwen/qwen3.6-27b` for free/developer keys. Old addon URLs/`GROQ_MODEL` values that still use those IDs are automatically mapped to their recommended replacements, so existing installs keep working.
+
+For GPT-OSS models the addon requests `reasoning_effort: "low"` and hides reasoning output; for Qwen 3.8 it disables reasoning entirely, which keeps subtitle translation fast and token-efficient. Reasoning models use `max_completion_tokens` so the answer is not crowded out by thinking tokens.
 
 ### Test API key
 
